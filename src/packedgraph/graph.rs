@@ -618,6 +618,46 @@ impl PackedGraph {
         );
     }
 
+    /// As `with_all_paths_mut_ctx_chn_new`, but the closure sends
+    /// batches of step updates, which cuts the channel traffic from
+    /// one message per step to one per batch.
+    pub fn with_all_paths_mut_ctx_chn_chunked<F>(&mut self, f: F)
+    where
+        for<'b> F: Fn(
+                PathId,
+                &mut crossbeam_channel::Sender<(PathId, Vec<paths::StepUpdate>)>,
+                &mut paths::PackedPathMut<'b>,
+            ) + Sync,
+    {
+        use crossbeam_channel::unbounded;
+
+        let (sender, receiver) =
+            unbounded::<(PathId, Vec<paths::StepUpdate>)>();
+
+        let paths = &mut self.paths;
+        let nodes = &mut self.nodes;
+        let occurrences = &mut self.occurrences;
+
+        rayon::join(
+            || {
+                Self::apply_node_occurrence_consumer(
+                    receiver,
+                    nodes,
+                    occurrences,
+                );
+            },
+            || {
+                let mut mut_ctx = paths.get_all_paths_mut_ctx();
+                let refs_mut = mut_ctx.par_iter_mut();
+
+                refs_mut.for_each_with(sender, |s, path| {
+                    let path_id = path.path_id;
+                    f(path_id, s, path);
+                });
+            },
+        );
+    }
+
     pub fn with_all_paths_mut_ctx_chn<F>(&mut self, f: F)
     where
         for<'b> F: Fn(PathId, &mut paths::PackedPathMut<'b>) -> Vec<paths::StepUpdate>

@@ -537,6 +537,105 @@ impl<'a> PackedPathMut<'a> {
         step
     }
 
+    /// As `append_handles_iter_chn`, but sends the step updates in
+    /// batches of `chunk_size`. One channel message per step costs
+    /// more than the work the consumer does with it, on a graph with
+    /// hundreds of millions of steps.
+    pub fn append_handles_iter_chunked<I>(
+        &mut self,
+        sender: &mut Sender<(PathId, Vec<StepUpdate>)>,
+        mut iter: I,
+        chunk_size: usize,
+    ) where
+        I: Iterator<Item = Handle>,
+    {
+        let steps_page_size = self.path.steps_ref().steps.page_size();
+        let links_page_size = self.path.steps_ref().links.page_size();
+
+        let mut steps_buf: Vec<u64> = Vec::with_capacity(steps_page_size);
+        let mut links_buf: Vec<u64> = Vec::with_capacity(links_page_size);
+        let mut page_buf: Vec<u64> = Vec::with_capacity(steps_page_size);
+
+        let chunk_size = chunk_size.max(1);
+        let mut updates: Vec<StepUpdate> = Vec::with_capacity(chunk_size);
+
+        let mut cur_ptr = self.path.steps_ref().storage_len() + 1;
+
+        if self.head.is_null() {
+            self.head = StepPtr::from_one_based(cur_ptr);
+        }
+
+        let path_id = self.path_id;
+        let steps_mut = self.path.steps_mut();
+
+        let send = |sender: &mut Sender<(PathId, Vec<StepUpdate>)>,
+                    batch: Vec<StepUpdate>| {
+            sender.send((path_id, batch)).unwrap_or_else(|_| {
+                panic!(
+                    "Error sending updates for path {} in append_handles_iter_chunked",
+                    path_id.0
+                );
+            });
+        };
+
+        while let Some(handle) = iter.next() {
+            steps_buf.push(handle.pack());
+
+            links_buf.push(StepPtr::from_one_based(cur_ptr - 1).pack());
+            links_buf.push(StepPtr::from_one_based(cur_ptr + 1).pack());
+
+            updates.push(StepUpdate::Insert {
+                handle,
+                step: StepPtr::from_one_based(cur_ptr),
+            });
+
+            if updates.len() >= chunk_size {
+                let batch = std::mem::replace(
+                    &mut updates,
+                    Vec::with_capacity(chunk_size),
+                );
+                send(sender, batch);
+            }
+
+            if steps_buf.len() >= steps_page_size {
+                steps_mut.steps.append_pages(&mut page_buf, &steps_buf);
+                steps_buf.clear();
+            }
+
+            if links_buf.len() >= links_page_size {
+                steps_mut.links.append_pages(&mut page_buf, &links_buf);
+                links_buf.clear();
+            }
+
+            cur_ptr += 1;
+        }
+
+        if !updates.is_empty() {
+            send(sender, updates);
+        }
+
+        if !steps_buf.is_empty() {
+            self.path
+                .steps_mut()
+                .steps
+                .append_pages(&mut page_buf, &steps_buf);
+            steps_buf.clear();
+        }
+
+        if !links_buf.is_empty() {
+            self.path
+                .steps_mut()
+                .links
+                .append_pages(&mut page_buf, &links_buf);
+            links_buf.clear();
+        }
+
+        let links_len = self.path.steps_ref().links.len();
+        self.path.steps_mut().links.set(links_len - 1, 0);
+
+        self.tail = StepPtr::from_one_based(cur_ptr - 1);
+    }
+
     #[inline]
     pub fn append_handles_iter_chn<I>(
         &mut self,
