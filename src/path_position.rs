@@ -24,34 +24,56 @@ impl PathPositionMap {
     /// constructed by appending steps in order, and that no steps
     /// have been deleted!
     pub fn index_paths(graph: &PackedGraph) -> Self {
-        let mut paths: Vec<PathPositionIndex> =
-            Vec::with_capacity(graph.path_count());
+        Self::index_paths_with_progress(graph, |_, _| ())
+    }
+
+    /// As `index_paths`, calling `on_path` with the number of paths
+    /// indexed so far and the total after each path. It is called
+    /// from several threads, in no particular order.
+    pub fn index_paths_with_progress<F>(graph: &PackedGraph, on_path: F) -> Self
+    where
+        F: Fn(usize, usize) + Sync + Send,
+    {
+        use rayon::prelude::*;
 
         let mut path_ids = graph.path_ids().collect::<Vec<_>>();
         path_ids.sort();
 
-        for path_id in path_ids {
-            let mut path_index = PathPositionIndex::default();
+        let total = path_ids.len();
+        let done = std::sync::atomic::AtomicUsize::new(0);
 
-            let mut pos_offset = 1usize;
-            let mut last_step_offset = 0usize;
+        let paths: Vec<PathPositionIndex> = path_ids
+            .into_par_iter()
+            .map(|path_id| {
+                let mut path_index = PathPositionIndex::default();
 
-            if let Some(steps) = graph.path_steps(path_id) {
-                for (_step_ix, step) in steps {
-                    let seq_len = graph.sequence(step.handle).count();
+                let mut pos_offset = 1usize;
+                let mut last_step_offset = 0usize;
 
-                    path_index.step_positions.append(pos_offset as u64);
+                if let Some(steps) = graph.path_steps(path_id) {
+                    for (_step_ix, step) in steps {
+                        // the node's length is stored, so read it
+                        // rather than decoding the sequence to count it
+                        let seq_len = graph.node_len(step.handle);
 
-                    last_step_offset = pos_offset;
-                    pos_offset += seq_len;
+                        path_index.step_positions.append(pos_offset as u64);
+
+                        last_step_offset = pos_offset;
+                        pos_offset += seq_len;
+                    }
                 }
-            }
 
-            path_index.last_step_offset = last_step_offset;
-            path_index.base_len = pos_offset;
+                path_index.last_step_offset = last_step_offset;
+                path_index.base_len = pos_offset;
 
-            paths.push(path_index);
-        }
+                let n = done
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                on_path(n, total);
+
+                path_index
+            })
+            .collect();
 
         Self { paths }
     }
