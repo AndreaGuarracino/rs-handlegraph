@@ -425,6 +425,17 @@ impl PackedGraph {
         let mut to_remove: Vec<(usize, OccurListIx, StepPtr)> =
             Vec::with_capacity(124);
 
+        // The head of each node's occurrence list is read and written
+        // once per step. Going through the paged bit-packed vector for
+        // that costs a bit extraction every time, so mirror it in a
+        // plain vector here and pack it back once at the end. It is
+        // one u64 per node, not per step.
+        let node_count = nodes.node_occurrence_map.len();
+        let mut heads: Vec<u64> = Vec::with_capacity(node_count);
+        for ix in 0..node_count {
+            heads.push(nodes.node_occurrence_map.get(ix));
+        }
+
         while let Ok((path_id, updates)) = receiver.recv() {
             path_id_buf.clear();
             offset_buf.clear();
@@ -439,24 +450,20 @@ impl PackedGraph {
                         let rec_id = nodes.handle_record(handle).unwrap();
                         let vec_ix = rec_id.to_zero_based().unwrap();
 
-                        let occur_ix: OccurListIx =
-                            nodes.node_occurrence_map.get_unpack(vec_ix);
+                        let occur_ix = OccurListIx::unpack(heads[vec_ix]);
 
                         path_id_buf.push(path_id.pack());
                         offset_buf.push(step.pack());
                         next_ptr_buf.push(occur_ix.pack());
 
-                        nodes
-                            .node_occurrence_map
-                            .set_pack(vec_ix, new_occur_ix);
+                        heads[vec_ix] = new_occur_ix.pack();
                         new_occur_ix += 1;
                     }
                     StepUpdate::Remove { handle, step } => {
                         let rec_id = nodes.handle_record(handle).unwrap();
                         let vec_ix = rec_id.to_zero_based().unwrap();
 
-                        let occur_head =
-                            nodes.node_occurrence_map.get_unpack(vec_ix);
+                        let occur_head = OccurListIx::unpack(heads[vec_ix]);
 
                         to_remove.push((vec_ix, occur_head, step));
                     }
@@ -481,10 +488,14 @@ impl PackedGraph {
 
                 if let Some(new_head) = new_occur_ix {
                     if new_head != occur_head {
-                        nodes.node_occurrence_map.set_pack(vec_ix, new_head);
+                        heads[vec_ix] = new_head.pack();
                     }
                 }
             }
+        }
+
+        for (ix, &head) in heads.iter().enumerate() {
+            nodes.node_occurrence_map.set(ix, head);
         }
     }
 
