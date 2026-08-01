@@ -412,6 +412,74 @@ impl<T: PagedCodec> PagedIntVec<T> {
     }
 }
 
+/// Sequential reader over a `PagedIntVec`.
+///
+/// `get` recomputes the page index, loads the page's anchor and
+/// bounds-checks on every element. Walking a whole path that way is
+/// three lookups per step, and a pangenome has hundreds of millions of
+/// them. This hoists the page and the anchor and only refreshes them
+/// when the walk crosses a page boundary.
+pub struct PagedIter<'a, T: PagedCodec> {
+    vec: &'a PagedIntVec<T>,
+    ix: usize,
+    end: usize,
+    page: Option<&'a PackedIntVec>,
+    anchor: u64,
+}
+
+impl<'a, T: PagedCodec> Iterator for PagedIter<'a, T> {
+    type Item = u64;
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        if self.ix >= self.end {
+            return None;
+        }
+
+        let offset = self.ix % self.vec.page_size;
+
+        if offset == 0 || self.page.is_none() {
+            let page_ix = self.ix / self.vec.page_size;
+            self.page = self.vec.pages.get(page_ix);
+            self.anchor = self.vec.anchors.get(page_ix);
+        }
+
+        let page = self.page?;
+        let value = T::decode(page.get(offset), self.anchor);
+
+        self.ix += 1;
+
+        Some(value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.end.saturating_sub(self.ix);
+        (n, Some(n))
+    }
+}
+
+impl<T: PagedCodec> PagedIntVec<T> {
+    /// Read `start..end` in order, hoisting the page and anchor.
+    ///
+    /// The range is clamped to the entries this vector actually owns:
+    /// every page's inner `PackedIntVec` is resized to `page_size` even
+    /// when only part of the last one is used, so reading past
+    /// `num_entries` would return decoded padding as if it were data.
+    pub fn iter_range(&self, start: usize, end: usize) -> PagedIter<'_, T> {
+        let end = end.min(self.num_entries);
+        let start = start.min(end);
+
+        PagedIter {
+            vec: self,
+            ix: start,
+            end,
+            page: None,
+            anchor: 0,
+        }
+    }
+}
+
 impl<T: PagedCodec> PackedCollection for PagedIntVec<T> {
     #[inline]
     fn len(&self) -> usize {

@@ -274,6 +274,34 @@ impl StepList {
         Some(new_ix)
     }
 
+    /// Walk the steps in storage order, hoisting the page and anchor.
+    ///
+    /// Only valid when the list is exactly one path appended in order,
+    /// which `implicit_links` records. The linked-list walk costs a
+    /// fresh page lookup, anchor load and bounds check per step, and a
+    /// pangenome has hundreds of millions of them.
+    pub fn iter_seq(
+        &self,
+    ) -> Option<impl Iterator<Item = (StepPtr, Handle)> + '_> {
+        if !self.implicit_links || self.removed_steps > 0 {
+            return None;
+        }
+
+        let len = self.steps.len();
+
+        Some(
+            self.steps
+                .iter_range(0, len)
+                .enumerate()
+                .map(|(i, packed)| {
+                    (
+                        StepPtr::from_one_based(i + 1),
+                        Handle::from_integer(packed),
+                    )
+                }),
+        )
+    }
+
     pub fn iter(
         &self,
         head: StepPtr,

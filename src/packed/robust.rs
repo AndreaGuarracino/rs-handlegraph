@@ -79,6 +79,35 @@ impl RobustPagedIntVec {
     }
 }
 
+impl RobustPagedIntVec {
+    /// Read `start..end` in order, hoisting the page and anchor.
+    ///
+    /// Chains the raw first page and the coded remainder, so callers
+    /// do not have to know the split exists.
+    pub fn iter_range(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = u64> + '_ {
+        let len = self.len();
+        let end = end.min(len);
+        let start = start.min(end);
+
+        let split = self.page_width();
+
+        let first_lo = start.min(split);
+        let first_hi = end.min(split);
+
+        let rest_lo = start.saturating_sub(split);
+        let rest_hi = end.saturating_sub(split);
+
+        let first = (first_lo..first_hi).map(move |i| self.first_page.get(i));
+        let rest = self.other_pages.iter_range(rest_lo, rest_hi);
+
+        first.chain(rest)
+    }
+}
+
 impl PackedCollection for RobustPagedIntVec {
     #[inline]
     fn len(&self) -> usize {
@@ -209,6 +238,61 @@ mod tests {
             } else {
                 paged.len() == len_before - 1
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod iter_range_tests {
+    use super::*;
+
+    fn build(n: usize) -> RobustPagedIntVec {
+        let mut v = RobustPagedIntVec::new(64);
+        // values that cross the raw first page into the coded pages,
+        // and that go both above and below each page's anchor
+        for i in 0..n {
+            let x = i as u64;
+            v.append((x * 37) % 5000 + 1);
+        }
+        v
+    }
+
+    #[test]
+    fn iter_range_matches_get() {
+        for n in [0usize, 1, 63, 64, 65, 200, 1000] {
+            let v = build(n);
+
+            let seq = v.iter_range(0, n).collect::<Vec<_>>();
+            let want = (0..n).map(|i| v.get(i)).collect::<Vec<_>>();
+
+            assert_eq!(seq, want, "len {}", n);
+        }
+    }
+
+    #[test]
+    fn iter_range_subranges_match_get() {
+        let n = 500;
+        let v = build(n);
+
+        for &(a, b) in &[
+            (0usize, 0usize),
+            (0, 1),
+            (0, 64),
+            (63, 65),
+            (64, 200),
+            (100, 100),
+            (300, 500),
+            (499, 500),
+            // past the end must clamp, not read page padding
+            (450, 900),
+            (600, 900),
+        ] {
+            let seq = v.iter_range(a, b).collect::<Vec<_>>();
+            let hi = b.min(n);
+            let lo = a.min(hi);
+            let want = (lo..hi).map(|i| v.get(i)).collect::<Vec<_>>();
+
+            assert_eq!(seq, want, "range {}..{}", a, b);
         }
     }
 }

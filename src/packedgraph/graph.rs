@@ -96,6 +96,22 @@ impl Defragment for PackedGraph {
 }
 
 impl PackedGraph {
+    /// A path's steps in storage order, hoisting the packed page and
+    /// anchor, when the path is one contiguous append-only run.
+    ///
+    /// Returns None otherwise, so the caller falls back to the
+    /// linked-list walk. The list walk costs a page lookup, an anchor
+    /// load and a bounds check per step, and loading a pangenome does
+    /// that hundreds of millions of times.
+    pub fn path_steps_seq(
+        &self,
+        id: PathId,
+    ) -> Option<
+        impl Iterator<Item = (paths::StepPtr, crate::handle::Handle)> + '_,
+    > {
+        self.paths.paths.get(id.0 as usize)?.iter_seq()
+    }
+
     pub fn new() -> Self {
         Default::default()
     }
