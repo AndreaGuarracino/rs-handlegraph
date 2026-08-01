@@ -635,11 +635,10 @@ impl<'a> PackedPathMut<'a> {
         let mut links_buf: Vec<u64> = Vec::with_capacity(links_page_size);
         let mut page_buf: Vec<u64> = Vec::with_capacity(steps_page_size);
 
-        let mut cur_ptr = self.path.steps_ref().storage_len() + 1;
+        let first_ptr = self.path.steps_ref().storage_len() + 1;
+        let mut cur_ptr = first_ptr;
 
-        if self.head.is_null() {
-            self.head = StepPtr::from_one_based(cur_ptr);
-        }
+        let head_was_null = self.head.is_null();
 
         let steps_mut = self.path.steps_mut();
 
@@ -663,6 +662,19 @@ impl<'a> PackedPathMut<'a> {
         }
 
         let _ = (&mut links_buf, links_page_size);
+
+        // A head pointer is only valid once a step exists behind it.
+        // Setting it before consuming the iterator left a path with no
+        // steps pointing at step 1, and walking that read past the end
+        // of the step vector: one `P name * *` line was enough to take
+        // down every path query for the whole file.
+        if cur_ptr == first_ptr {
+            return;
+        }
+
+        if head_was_null {
+            self.head = StepPtr::from_one_based(first_ptr);
+        }
 
         // Appended in order, so prev and next of every step follow
         // from its index. Storing them costs two packed writes per
