@@ -680,9 +680,13 @@ pub(crate) mod tests {
             ptrs.push((ix + 1) as u64);
 
             handles.push(path_ref.path.steps.get(ix));
-            let l_ix = ix * 2;
-            prevs.push(path_ref.path.links.get(l_ix));
-            nexts.push(path_ref.path.links.get(l_ix + 1));
+
+            let step = path_ref
+                .path
+                .get_step(paths::StepPtr::from_one_based(ix + 1));
+
+            prevs.push(step.map(|s| s.prev.pack()).unwrap_or(0));
+            nexts.push(step.map(|s| s.next.pack()).unwrap_or(0));
         }
 
         print!(" Index  - ");

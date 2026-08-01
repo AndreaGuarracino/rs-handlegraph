@@ -64,6 +64,12 @@ pub struct StepList {
     pub(crate) links: RobustPagedIntVec,
     pub(crate) removed_steps: usize,
     pub(crate) path_deleted: bool,
+    /// A path built only by appending has prev = ix - 1 and
+    /// next = ix + 1 for every step, so `links` holds nothing that
+    /// cannot be derived. Loading a pangenome writes hundreds of
+    /// millions of those, so skip them and derive instead. Any edit
+    /// materializes the array first and clears this.
+    pub(crate) implicit_links: bool,
 }
 
 /// A representation of a step that's added to a path, that must be
@@ -84,6 +90,7 @@ impl Default for StepList {
             links: RobustPagedIntVec::new(NARROW_PAGE_WIDTH),
             removed_steps: 0,
             path_deleted: false,
+            implicit_links: false,
         }
     }
 }
@@ -114,6 +121,7 @@ impl StepList {
         prev: u64,
         next: u64,
     ) -> StepPtr {
+        self.materialize_links();
         let new_ix = StepPtr::from_zero_based(self.storage_len());
         self.steps.append(handle.pack());
         self.links.append(prev);
@@ -121,8 +129,53 @@ impl StepList {
         new_ix
     }
 
+    /// prev and next of a step in an append-only path
+    #[inline]
+    fn derived_links(&self, ix: StepPtr) -> (StepPtr, StepPtr) {
+        let one_based = ix.pack() as usize;
+
+        let prev = if one_based <= 1 {
+            StepPtr::null()
+        } else {
+            StepPtr::from_one_based(one_based - 1)
+        };
+
+        let next = if one_based >= self.steps.len() {
+            StepPtr::null()
+        } else {
+            StepPtr::from_one_based(one_based + 1)
+        };
+
+        (prev, next)
+    }
+
+    /// Write out the links that `implicit_links` was standing in for,
+    /// so the list can be edited like any other
+    pub(crate) fn materialize_links(&mut self) {
+        if !self.implicit_links {
+            return;
+        }
+
+        self.implicit_links = false;
+
+        let count = self.steps.len();
+        self.links.clear();
+
+        for one_based in 1..=count {
+            let ix = StepPtr::from_one_based(one_based);
+            let (prev, next) = self.derived_links(ix);
+            self.links.append(prev.pack());
+            self.links.append(next.pack());
+        }
+    }
+
     fn link_record(&self, ix: StepPtr) -> Option<(StepPtr, StepPtr)> {
         let link_ix = PathLinkRecordIx::from_one_based_ix(ix)?;
+
+        if self.implicit_links {
+            return Some(self.derived_links(ix));
+        }
+
         let prev = self.links.get_unpack(link_ix.record_ix(0));
         let next = self.links.get_unpack(link_ix.record_ix(1));
         Some((prev, next))
@@ -146,12 +199,22 @@ impl StepList {
 
     pub(super) fn prev_step(&self, ix: StepPtr) -> Option<StepPtr> {
         let link_ix = ix.to_record_ix(2, 0)?;
+
+        if self.implicit_links {
+            return Some(self.derived_links(ix).0);
+        }
+
         let link = self.links.get_unpack(link_ix);
         Some(link)
     }
 
     pub(super) fn next_step(&self, ix: StepPtr) -> Option<StepPtr> {
         let link_ix = ix.to_record_ix(2, 1)?;
+
+        if self.implicit_links {
+            return Some(self.derived_links(ix).1);
+        }
+
         let link = self.links.get_unpack(link_ix);
         Some(link)
     }
@@ -161,6 +224,7 @@ impl StepList {
         ix: StepPtr,
         handle: Handle,
     ) -> Option<StepPtr> {
+        self.materialize_links();
         let new_ix = StepPtr::from_zero_based(self.steps.len());
         let link_ix = PathLinkRecordIx::from_one_based_ix(ix)?;
 
@@ -188,6 +252,7 @@ impl StepList {
         ix: StepPtr,
         handle: Handle,
     ) -> Option<StepPtr> {
+        self.materialize_links();
         let new_ix = StepPtr::from_zero_based(self.storage_len());
         let link_ix = PathLinkRecordIx::from_one_based_ix(ix)?;
 
@@ -222,6 +287,7 @@ impl StepList {
         head: StepPtr,
         tail: StepPtr,
     ) -> list::IterMut<'_, StepList> {
+        self.materialize_links();
         list::IterMut::new_double(self, head, tail)
     }
 
@@ -255,11 +321,17 @@ impl PackedList for StepList {
     #[inline]
     fn get_record(&self, ptr: StepPtr) -> Option<PackedStep> {
         let link_ix = PathLinkRecordIx::from_one_based_ix(ptr)?;
-        let prev = self.links.get_unpack(link_ix.record_ix(0));
-        let next = self.links.get_unpack(link_ix.record_ix(1));
 
         let step_ix = ptr.to_record_start(1)?;
         let handle = self.steps.get_unpack(step_ix);
+
+        if self.implicit_links {
+            let (prev, next) = self.derived_links(ptr);
+            return Some(PackedStep { prev, next, handle });
+        }
+
+        let prev = self.links.get_unpack(link_ix.record_ix(0));
+        let next = self.links.get_unpack(link_ix.record_ix(1));
 
         Some(PackedStep { prev, next, handle })
     }
@@ -280,6 +352,8 @@ impl PackedListMut for StepList {
 
     #[inline]
     fn remove_at_pointer(&mut self, ptr: StepPtr) -> Option<Self::ListLink> {
+        self.materialize_links();
+
         let step_ix = ptr.to_record_ix(1, 0)?;
 
         let prev_ix = ptr.to_record_ix(2, 0)?;
@@ -338,6 +412,8 @@ impl Defragment for StepList {
         if self.removed_steps == 0 || self.path_deleted {
             return None;
         }
+
+        self.materialize_links();
 
         let total_len = self.storage_len();
         let new_length = self.len();
@@ -508,6 +584,10 @@ impl<'a> PackedPathMut<'a> {
         path: &'a mut StepList,
         properties: &PathPropertyRecord,
     ) -> Self {
+        // anything reached through a mutable path context may edit the
+        // list, so the derived links have to become real first
+        path.materialize_links();
+
         Self {
             path_id,
             path: StepListMut(path),
@@ -566,17 +646,9 @@ impl<'a> PackedPathMut<'a> {
         while let Some(handle) = iter.next() {
             steps_buf.push(handle.pack());
 
-            links_buf.push(StepPtr::from_one_based(cur_ptr - 1).pack());
-            links_buf.push(StepPtr::from_one_based(cur_ptr + 1).pack());
-
             if steps_buf.len() >= steps_page_size {
                 steps_mut.steps.append_pages(&mut page_buf, &steps_buf);
                 steps_buf.clear();
-            }
-
-            if links_buf.len() >= links_page_size {
-                steps_mut.links.append_pages(&mut page_buf, &links_buf);
-                links_buf.clear();
             }
 
             cur_ptr += 1;
@@ -590,16 +662,12 @@ impl<'a> PackedPathMut<'a> {
             steps_buf.clear();
         }
 
-        if !links_buf.is_empty() {
-            self.path
-                .steps_mut()
-                .links
-                .append_pages(&mut page_buf, &links_buf);
-            links_buf.clear();
-        }
+        let _ = (&mut links_buf, links_page_size);
 
-        let links_len = self.path.steps_ref().links.len();
-        self.path.steps_mut().links.set(links_len - 1, 0);
+        // Appended in order, so prev and next of every step follow
+        // from its index. Storing them costs two packed writes per
+        // step and over a gigabyte on a pangenome.
+        self.path.steps_mut().implicit_links = true;
 
         self.tail = StepPtr::from_one_based(cur_ptr - 1);
     }
@@ -1661,11 +1729,11 @@ pub(crate) mod tests {
         for ix in 0..path.steps.len() {
             let handle: Handle = path.steps.get_unpack(ix);
 
-            let l_ix = ix * 2;
-            let prev: StepPtr = path.links.get_unpack(l_ix);
-            let next: StepPtr = path.links.get_unpack(l_ix + 1);
-
             let index = ix + 1;
+            let (prev, next) = path
+                .get_step(StepPtr::from_one_based(index))
+                .map(|s| (s.prev, s.next))
+                .unwrap_or((StepPtr::null(), StepPtr::null()));
 
             let node = u64::from(handle.id());
 
@@ -1697,11 +1765,11 @@ pub(crate) mod tests {
         for ix in 0..path.steps.len() {
             let handle: Handle = path.steps.get_unpack(ix);
 
-            let l_ix = ix * 2;
-            let prev: StepPtr = path.links.get_unpack(l_ix);
-            let next: StepPtr = path.links.get_unpack(l_ix + 1);
-
             let index = ix + 1;
+            let (prev, next) = path
+                .get_step(StepPtr::from_one_based(index))
+                .map(|s| (s.prev, s.next))
+                .unwrap_or((StepPtr::null(), StepPtr::null()));
 
             results.push((
                 index,
