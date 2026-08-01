@@ -288,13 +288,20 @@ impl<T: PagedCodec> PagedIntVec<T> {
 
         let (page, rest) = data.split_at(split_index);
 
-        let mut anchor = self.anchors.get(self.pages.len() - 1);
+        // get and set address the page holding an element as
+        // index / page_size, so the page being filled has to be found
+        // the same way. Using pages.len() - 1 instead agrees only
+        // while num_entries and pages.len() stay in step, which
+        // reserve() breaks.
+        let last_page_ix = self.num_entries / self.page_size;
+
+        let mut anchor = self.anchors.get(last_page_ix);
 
         if anchor == 0 {
             anchor =
                 page.iter().copied().filter(|&x| x != 0).min().unwrap_or(0);
 
-            self.anchors.set(self.pages.len() - 1, anchor);
+            self.anchors.set(last_page_ix, anchor);
         }
 
         buf.clear();
@@ -306,7 +313,7 @@ impl<T: PagedCodec> PagedIntVec<T> {
 
         let width = buf.iter().copied().max().map(super::width_for)?;
 
-        let last_page = self.pages.last_mut()?;
+        let last_page = self.pages.get_mut(last_page_ix)?;
 
         // the pages must all have page_size entries on the
         // PackedIntVec, so to use append_iter to fill the remainder
@@ -367,10 +374,29 @@ impl<T: PagedCodec> PagedIntVec<T> {
     }
 
     #[inline]
+    /// Bulk append.
+    ///
+    /// This path always pushes whole new pages, so it requires that
+    /// the pages currently hold exactly the entries counted by
+    /// `num_entries`. `reserve` breaks that: it pushes empty pages
+    /// without raising `num_entries`, and the appended data would then
+    /// land past them while `get` kept reading the reserved ones. That
+    /// combination has no callers, and this asserts rather than
+    /// silently losing every value.
     pub fn append_pages(&mut self, buf: &mut Vec<u64>, mut data: &[u64]) {
         if data.is_empty() {
             return;
         }
+
+        assert!(
+            self.pages.len()
+                == (self.num_entries + self.page_size - 1) / self.page_size,
+            "append_pages needs {} pages for {} entries, found {}: \
+             reserve() and bulk append do not compose",
+            (self.num_entries + self.page_size - 1) / self.page_size,
+            self.num_entries,
+            self.pages.len()
+        );
 
         if !self.pages_full() {
             data = self.fill_last_page(buf, data).unwrap();
@@ -586,6 +612,71 @@ mod tests {
             };
 
             len_correct
+        }
+    }
+}
+
+#[cfg(test)]
+mod fill_last_page_tests {
+    use super::*;
+    use crate::packed::traits::*;
+
+    /// reserve() grows pages without growing num_entries, so the page
+    /// holding the next element stops being the last page in the Vec.
+    /// fill_last_page addressed it as pages.len() - 1 while get and set
+    /// use index / page_size, which silently wrote the anchor and the
+    /// data into a different page.
+    #[test]
+    fn append_pages_with_no_reserve_round_trips() {
+        let page_size = 16;
+
+        let mut v = PagedIntVec::new(page_size);
+        let mut buf: Vec<u64> = Vec::new();
+
+        let values: Vec<u64> = (0..50u64).map(|i| (i * 7) + 3).collect();
+
+        v.append_pages(&mut buf, &values);
+
+        assert_eq!(v.len(), values.len());
+
+        for (i, &want) in values.iter().enumerate() {
+            assert_eq!(v.get(i), want, "index {}", i);
+        }
+    }
+
+    /// reserve() leaves pages the bulk append would write past, which
+    /// used to lose every appended value silently
+    #[test]
+    #[should_panic(expected = "do not compose")]
+    fn append_pages_after_reserve_is_rejected() {
+        let mut v = PagedIntVec::new(16);
+        let mut buf: Vec<u64> = Vec::new();
+
+        v.reserve(17);
+        v.append_pages(&mut buf, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn append_pages_in_several_calls_round_trips() {
+        let page_size = 16;
+
+        let mut v = PagedIntVec::new(page_size);
+        let mut buf: Vec<u64> = Vec::new();
+
+        let mut all: Vec<u64> = Vec::new();
+
+        for chunk in 0..7u64 {
+            let values: Vec<u64> =
+                (0..13u64).map(|i| (chunk * 100) + i + 1).collect();
+
+            v.append_pages(&mut buf, &values);
+            all.extend(values);
+        }
+
+        assert_eq!(v.len(), all.len());
+
+        for (i, &want) in all.iter().enumerate() {
+            assert_eq!(v.get(i), want, "index {}", i);
         }
     }
 }

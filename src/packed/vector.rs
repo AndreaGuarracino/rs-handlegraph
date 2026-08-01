@@ -331,7 +331,9 @@ impl<'a> Iterator for Iter<'a> {
     #[inline]
     fn last(mut self) -> Option<u64> {
         if self.ix < self.end {
-            self.iter.nth(self.end - self.ix)
+            // nth is zero based, so the final element of the range is
+            // at end - ix - 1, not end - ix
+            self.iter.nth(self.end - self.ix - 1)
         } else {
             None
         }
@@ -339,9 +341,13 @@ impl<'a> Iterator for Iter<'a> {
 
     #[inline]
     fn nth(&mut self, n: usize) -> Option<u64> {
+        // ix has to track what was consumed, or a later next() or nth()
+        // hands back an element this call already skipped past
         if self.ix + n < self.end {
+            self.ix += n + 1;
             self.iter.nth(n)
         } else {
+            self.ix = self.end;
             None
         }
     }
@@ -507,6 +513,61 @@ mod tests {
             }
 
             vector.into_iter().eq(intvec.iter())
+        }
+    }
+}
+
+#[cfg(test)]
+mod iter_bounds_tests {
+    use super::*;
+
+    fn filled(n: usize) -> PackedIntVec {
+        let mut v = PackedIntVec::new();
+        for i in 0..n {
+            v.append((i as u64) + 1);
+        }
+        v
+    }
+
+    #[test]
+    fn last_is_the_last_element() {
+        for n in 1..40usize {
+            let v = filled(n);
+            assert_eq!(v.iter().last(), Some(n as u64), "len {}", n);
+        }
+
+        assert_eq!(filled(0).iter().last(), None);
+    }
+
+    #[test]
+    fn nth_advances_the_cursor() {
+        let v = filled(10);
+
+        let mut it = v.iter();
+        assert_eq!(it.nth(0), Some(1));
+        assert_eq!(it.next(), Some(2));
+
+        let mut it = v.iter();
+        assert_eq!(it.nth(3), Some(4));
+        // the element after the one nth returned, not one already seen
+        assert_eq!(it.next(), Some(5));
+        assert_eq!(it.nth(1), Some(7));
+        assert_eq!(it.next(), Some(8));
+
+        // past the end leaves it exhausted rather than resuming
+        let mut it = v.iter();
+        assert_eq!(it.nth(100), None);
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn nth_matches_a_plain_walk() {
+        let v = filled(25);
+
+        for skip in 0..30usize {
+            let want = v.iter().collect::<Vec<_>>().into_iter().nth(skip);
+            let mut it = v.iter();
+            assert_eq!(it.nth(skip), want, "skip {}", skip);
         }
     }
 }
