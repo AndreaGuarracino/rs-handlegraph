@@ -436,6 +436,33 @@ impl PackedGraph {
             heads.push(nodes.node_occurrence_map.get(ix));
         }
 
+        // Same for the node id to record index map, which is another
+        // packed lookup on every step. One u32 per node id in range.
+        let min_id = nodes.id_index_map.min_id;
+        let max_id = nodes.id_index_map.max_id;
+
+        let mut id_to_vec_ix: Vec<u32> = Vec::new();
+        if max_id >= min_id {
+            let span = (max_id - min_id + 1) as usize;
+            id_to_vec_ix.reserve_exact(span);
+            for ix in 0..span {
+                let rec: NodeRecordId = nodes.id_index_map.deque.get_unpack(ix);
+                id_to_vec_ix.push(
+                    rec.to_zero_based()
+                        .map(|v| v as u32)
+                        .unwrap_or(std::u32::MAX),
+                );
+            }
+        }
+
+        let lookup = |handle: Handle| -> usize {
+            let id = u64::from(handle.id());
+            let ix = id.checked_sub(min_id).expect("node id below range");
+            let vec_ix = id_to_vec_ix[ix as usize];
+            debug_assert_ne!(vec_ix, std::u32::MAX, "node not in graph");
+            vec_ix as usize
+        };
+
         while let Ok((path_id, updates)) = receiver.recv() {
             path_id_buf.clear();
             offset_buf.clear();
@@ -447,8 +474,7 @@ impl PackedGraph {
             for step_update in updates {
                 match step_update {
                     StepUpdate::Insert { handle, step } => {
-                        let rec_id = nodes.handle_record(handle).unwrap();
-                        let vec_ix = rec_id.to_zero_based().unwrap();
+                        let vec_ix = lookup(handle);
 
                         let occur_ix = OccurListIx::unpack(heads[vec_ix]);
 
@@ -460,8 +486,7 @@ impl PackedGraph {
                         new_occur_ix += 1;
                     }
                     StepUpdate::Remove { handle, step } => {
-                        let rec_id = nodes.handle_record(handle).unwrap();
-                        let vec_ix = rec_id.to_zero_based().unwrap();
+                        let vec_ix = lookup(handle);
 
                         let occur_head = OccurListIx::unpack(heads[vec_ix]);
 
