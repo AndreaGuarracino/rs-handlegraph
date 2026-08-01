@@ -657,6 +657,26 @@ impl PackedGraph {
     /// As `with_all_paths_mut_ctx_chn_new`, but the closure sends
     /// batches of step updates, which cuts the channel traffic from
     /// one message per step to one per batch.
+    /// Runs `f` over every path in parallel with no step update
+    /// channel and no consumer, so nothing builds the node occurrence
+    /// index. Pair it with `append_handles_iter_no_occurrences`.
+    pub fn with_all_paths_mut_par<F>(&mut self, f: F)
+    where
+        for<'b> F: Fn(PathId, &mut paths::PackedPathMut<'b>) + Sync,
+    {
+        use rayon::prelude::*;
+
+        let paths = &mut self.paths;
+
+        let mut mut_ctx = paths.get_all_paths_mut_ctx();
+        let refs_mut = mut_ctx.par_iter_mut();
+
+        refs_mut.for_each(|path| {
+            let path_id = path.path_id;
+            f(path_id, path);
+        });
+    }
+
     pub fn with_all_paths_mut_ctx_chn_chunked<F>(&mut self, f: F)
     where
         for<'b> F: Fn(
