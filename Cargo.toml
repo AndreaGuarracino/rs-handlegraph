@@ -13,10 +13,10 @@ categories = ["science"]
 
 [dependencies]
 gfa = "0.10"
-fnv = "1.0"
-succinct = "0.5"
+fnv = "1.0.7"
+succinct = "0.5.2"
 rayon = "1.10"
-crossbeam-channel = "0.5"
+crossbeam-channel = "0.5.16"
 anyhow = "1.0"
 boomphf = "0.6"
 bstr = "1.13"
