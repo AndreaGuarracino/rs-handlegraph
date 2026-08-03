@@ -19,9 +19,14 @@ rayon = "1.10"
 crossbeam-channel = "0.5"
 anyhow = "1.0"
 boomphf = "0.5.8"
-bstr = "0.2"
+bstr = "1.13"
 log = "0.4"
 
 [dev-dependencies]
 quickcheck = "0.9"
 rand = "0.7"
+
+[patch.crates-io]
+# bstr 1 needs the gfa fork; crates.io gfa 0.10.0 still calls
+# ByteSlice::trim, which moved behind a feature in bstr 1
+gfa = { git = "https://github.com/AndreaGuarracino/rs-gfa", branch = "perf/parallel-index" }
